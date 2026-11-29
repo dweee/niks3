@@ -2,7 +2,7 @@
   description = "Development environment for this project";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/ebe7efa7572dcf8cac6afe2bba35317d69a76aa6";
+    nixpkgs.url = "github:NixOS/nixpkgs/7d8de1ad0d6ea99246c8ddbaa88f88c3b38be2a8";
 
     treefmt-nix.url = "github:numtide/treefmt-nix/36bb2486e0426bb2b4bee60f62378aa45f8a74e2";
     treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
