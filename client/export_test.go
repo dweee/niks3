@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/ed25519"
 	"io"
 	"net"
 	"net/http"
@@ -107,4 +108,20 @@ func (c *Client) SetRegistrationTimeout(d time.Duration) {
 // NewStallingTransport re-exports newStallingTransport for tests.
 func NewStallingTransport(timeout time.Duration, dial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Transport {
 	return newStallingTransport(timeout, dial)
+}
+
+// UpstreamContains exercises upstream filtering with a test-local TLS client.
+func UpstreamContains(ctx context.Context, store *url.URL, key ed25519.PublicKey, httpClient *http.Client, path string, info *PathInfo) bool {
+	filter := &upstreamFilter{
+		stores: []*url.URL{store},
+		keys:   map[string]ed25519.PublicKey{"upstream": key},
+		http:   httpClient,
+	}
+
+	return filter.contains(ctx, path, info)
+}
+
+// LocalClosure exposes closure filtering to the external test package.
+func LocalClosure(roots []string, paths map[string]*PathInfo, external map[string]bool) ([]string, map[string]*PathInfo) {
+	return localClosure(roots, paths, external)
 }

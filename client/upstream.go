@@ -6,7 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
-	"fmt"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,6 +19,8 @@ import (
 
 	"github.com/Mic92/niks3/server/signing"
 )
+
+const httpsScheme = "https"
 
 type upstreamFilter struct {
 	stores []*url.URL
@@ -38,21 +40,22 @@ func (c *Client) ConfigureUpstreams(stores, keys []string) error {
 		http: &http.Client{
 			Timeout: 5 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 5 || req.URL.Scheme != "https" || req.URL.User != nil {
+				if len(via) >= 5 || req.URL.Scheme != httpsScheme || req.URL.User != nil {
 					return http.ErrUseLastResponse
 				}
+
 				return nil
 			},
 		},
 	}
 	for _, value := range stores {
 		u, err := url.Parse(value)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" ||
+		if err != nil || u.Scheme != httpsScheme || u.Hostname() == "" ||
 			u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return fmt.Errorf("upstream substituters must be public HTTPS cache URLs")
+			return errors.New("upstream substituters must be public HTTPS cache URLs")
 		}
 		if strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), strings.TrimSuffix(c.baseURL.Hostname(), ".")) {
-			return fmt.Errorf("the destination cache cannot also be an upstream substituter")
+			return errors.New("the destination cache cannot also be an upstream substituter")
 		}
 		filter.stores = append(filter.stores, u)
 	}
@@ -60,14 +63,15 @@ func (c *Client) ConfigureUpstreams(stores, keys []string) error {
 		name, encoded, ok := strings.Cut(value, ":")
 		key, err := base64.StdEncoding.DecodeString(encoded)
 		if !ok || name == "" || err != nil || len(key) != ed25519.PublicKeySize {
-			return fmt.Errorf("invalid upstream signing public key")
+			return errors.New("invalid upstream signing public key")
 		}
 		filter.keys[name] = key
 	}
 	if len(filter.keys) == 0 {
-		return fmt.Errorf("upstream substituters require trusted public keys")
+		return errors.New("upstream substituters require trusted public keys")
 	}
 	c.upstream = filter
+
 	return nil
 }
 
@@ -110,6 +114,7 @@ queue:
 	close(jobs)
 	workers.Wait()
 	slog.Info("Checked upstream substituters", "available", len(external), "closure_paths", len(paths))
+
 	return external
 }
 
@@ -151,7 +156,7 @@ func (f *upstreamFilter) contains(ctx context.Context, path string, info *PathIn
 			continue
 		}
 		object, err := u.Parse(narURL)
-		if err != nil || object.Scheme != "https" || object.User != nil || !strings.EqualFold(object.Host, u.Host) {
+		if err != nil || object.Scheme != httpsScheme || object.User != nil || !strings.EqualFold(object.Host, u.Host) {
 			continue
 		}
 		req, err = http.NewRequestWithContext(ctx, http.MethodHead, object.String(), nil)
@@ -166,6 +171,7 @@ func (f *upstreamFilter) contains(ctx context.Context, path string, info *PathIn
 			}
 		}
 	}
+
 	return false
 }
 
@@ -219,6 +225,7 @@ func (f *upstreamFilter) matchNarinfo(body io.Reader, localFingerprint []byte, p
 			}
 		}
 	}
+
 	return "", 0
 }
 
@@ -234,6 +241,7 @@ func firstLocalPaths(refs []string, paths map[string]*PathInfo, external map[str
 		seen[path] = true
 		if !external[path] {
 			result = append(result, path)
+
 			return
 		}
 		for _, ref := range paths[path].References {
@@ -243,6 +251,7 @@ func firstLocalPaths(refs []string, paths map[string]*PathInfo, external map[str
 	for _, ref := range refs {
 		visit(ref)
 	}
+
 	return result
 }
 
@@ -252,10 +261,11 @@ func localClosure(roots []string, paths map[string]*PathInfo, external map[strin
 	graph := make(map[string]*PathInfo, len(paths)-len(external))
 	for path, info := range paths {
 		if !external[path] {
-			copy := *info
-			copy.References = firstLocalPaths(info.References, paths, external)
-			graph[path] = &copy
+			local := *info
+			local.References = firstLocalPaths(info.References, paths, external)
+			graph[path] = &local
 		}
 	}
+
 	return firstLocalPaths(roots, paths, external), graph
 }
