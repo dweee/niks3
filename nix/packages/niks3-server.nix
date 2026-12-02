@@ -6,26 +6,34 @@
 
 let
   common = import ./niks3-src.nix { inherit lib; };
-in
-pkgs.buildGoModule {
-  pname = "niks3-server";
-  inherit (common) version;
-  vendorHash = common.vendorHashServer;
+  server = pkgs.buildGoModule {
+    pname = "niks3-server";
+    inherit (common) version;
+    vendorHash = common.vendorHashServer;
 
-  src = lib.fileset.toSource {
-    inherit (common) root;
-    fileset = lib.fileset.unions [
-      common.commonFiles
-      common.srcsNoTests.api
-      common.srcsNoTests.server
-      common.srcsNoTests.ratelimit
-      common.srcsNoTests.cmd-niks3-server
-    ];
+    src = lib.fileset.toSource {
+      inherit (common) root;
+      fileset = lib.fileset.unions [
+        common.commonFiles
+        common.srcsNoTests.api
+        common.srcsNoTests.server
+        common.srcsNoTests.ratelimit
+        common.srcsNoTests.cmd-niks3-server
+      ];
+    };
+
+    subPackages = [ "cmd/niks3-server" ];
+
+    doCheck = false;
+
+    meta.mainProgram = "niks3-server";
   };
-
-  subPackages = [ "cmd/niks3-server" ];
-
-  doCheck = false;
-
-  meta.mainProgram = "niks3-server";
-}
+  # The external Darwin linker can incorporate temporary paths into LC_UUID.
+  # Bind the Mach-O identifier to the original package derivation before signing.
+  uuid = builtins.substring 0 32 (builtins.hashString "sha256" (builtins.baseNameOf server.drvPath));
+in
+server.overrideAttrs (
+  final: prev: {
+    ldflags = prev.ldflags ++ lib.optional (final.env.GOOS == "darwin") "-B=0x${uuid}";
+  }
+)
