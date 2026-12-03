@@ -554,6 +554,86 @@ func (c *Client) pushPaths(ctx context.Context, paths []string) ([]string, map[s
 	return closurePaths, reports, err
 }
 
+// uncachedClosureRoots skips complete closures before walking the local store.
+// Integrity verification and upstream discovery require inspecting every root.
+func (c *Client) uncachedClosureRoots(ctx context.Context, paths []string) ([]string, bool) {
+	if c.VerifyS3Integrity || c.upstream != nil {
+		slog.Debug("Checking closure objects before upload")
+
+		return paths, false
+	}
+
+	present, err := c.ClosuresExist(ctx, paths)
+	if err != nil {
+		slog.Debug("Cannot ask for pushed closures, pushing everything", "error", err)
+
+		return paths, false
+	}
+
+	if len(present) == 0 {
+		return paths, false
+	}
+
+	missing := paths[:0:0]
+	for _, path := range paths {
+		if !present[path] {
+			missing = append(missing, path)
+		}
+	}
+
+	if len(missing) == 0 {
+		slog.Info(fmt.Sprintf("All %d paths already cached", len(paths)))
+
+		return paths, true
+	}
+
+	return missing, false
+}
+
+// upstreamPaths finds paths already available upstream and records which
+// requested roots were found there.
+func (c *Client) upstreamPaths(ctx context.Context, roots []string, pathInfos map[string]*PathInfo, reports map[string]PathReport) (map[string]bool, error) {
+	if c.upstream == nil {
+		return map[string]bool{}, nil
+	}
+
+	keep := make(map[string]bool)
+	if c.KeepUploadRoots {
+		for _, root := range roots {
+			keep[root] = true
+		}
+	}
+
+	external := c.upstream.available(ctx, pathInfos, keep)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("checking upstream closure availability: %w", err)
+	}
+
+	for _, root := range roots {
+		if external[root] {
+			reports[root] = PathReport{Upstream: true}
+		}
+	}
+
+	return external, nil
+}
+
+func reportSkippedClosures(roots []string, pathInfos map[string]*PathInfo, external map[string]bool, reasons map[string]string, reports map[string]PathReport) {
+	if len(reasons) == 0 {
+		return
+	}
+
+	for _, root := range roots {
+		for _, localRoot := range firstLocalPaths([]string{root}, pathInfos, external) {
+			if why := reasons[localRoot]; why != "" {
+				reports[root] = PathReport{Skipped: why}
+
+				break
+			}
+		}
+	}
+}
+
 func (c *Client) pushPathsOnce(ctx context.Context, paths []string) ([]string, map[string]PathReport, error) {
 	startTime := time.Now()
 
@@ -582,28 +662,9 @@ func (c *Client) pushPathsOnce(ctx context.Context, paths []string) ([]string, m
 		return out
 	}
 
-	// Skip cached closures before the local closure walk, unless S3
-	// verification asks to check what the database believes present.
-	if c.VerifyS3Integrity || c.upstream != nil {
-		slog.Debug("Checking closure objects before upload")
-	} else if present, err := c.ClosuresExist(ctx, resolvedPaths); err != nil {
-		slog.Debug("Cannot ask for pushed closures, pushing everything", "error", err)
-	} else if len(present) > 0 {
-		missing := resolvedPaths[:0:0]
-
-		for _, p := range resolvedPaths {
-			if !present[p] {
-				missing = append(missing, p)
-			}
-		}
-
-		if len(missing) == 0 {
-			slog.Info(fmt.Sprintf("All %d paths already cached", len(resolvedPaths)))
-
-			return resolvedPaths, report(), nil
-		}
-
-		resolvedPaths = missing
+	resolvedPaths, cached := c.uncachedClosureRoots(ctx, resolvedPaths)
+	if cached {
+		return given, report(), nil
 	}
 
 	// Get path info for all paths and their closures
@@ -624,31 +685,20 @@ func (c *Client) pushPathsOnce(ctx context.Context, paths []string) ([]string, m
 		closurePaths = append(closurePaths, storePath)
 	}
 
+	external, err := c.upstreamPaths(ctx, resolvedPaths, pathInfos, reports)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	graph := pathInfos
-	var external map[string]bool
-	if c.upstream != nil {
-		keep := make(map[string]bool)
-		if c.KeepUploadRoots {
-			for _, root := range resolvedPaths {
-				keep[root] = true
-			}
-		}
-		external = c.upstream.available(ctx, pathInfos, keep)
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		if len(external) > 0 {
-			for _, root := range resolvedPaths {
-				if external[root] {
-					reports[root] = PathReport{Upstream: true}
-				}
-			}
-			resolvedPaths, graph = localClosure(resolvedPaths, pathInfos, external)
-		}
-		if len(resolvedPaths) == 0 {
-			slog.Info("Every closure path is available from upstream")
-			return closurePaths, report(), nil
-		}
+	if len(external) > 0 {
+		resolvedPaths, graph = localClosure(resolvedPaths, pathInfos, external)
+	}
+
+	if c.upstream != nil && len(resolvedPaths) == 0 {
+		slog.Info("Every closure path is available from upstream")
+
+		return closurePaths, report(), nil
 	}
 
 	// Skip closures containing paths larger than the server's max NAR size.
@@ -665,17 +715,7 @@ func (c *Client) pushPathsOnce(ctx context.Context, paths []string) ([]string, m
 	resolvedPaths, graph, skipped = filterOversizedClosures(resolvedPaths, graph, maxNarSize)
 	c.ReportSkippedUploads(ctx, skipped.Paths, skipped.NarBytes)
 
-	for _, root := range given {
-		if len(skipped.Reasons) == 0 {
-			break
-		}
-		for _, localRoot := range firstLocalPaths([]string{root}, pathInfos, external) {
-			if why := skipped.Reasons[localRoot]; why != "" {
-				reports[root] = PathReport{Skipped: why}
-				break
-			}
-		}
-	}
+	reportSkippedClosures(given, pathInfos, external, skipped.Reasons, reports)
 
 	if len(resolvedPaths) == 0 {
 		slog.Warn("All closures skipped by server max NAR size, nothing to upload")

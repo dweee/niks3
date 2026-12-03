@@ -1,7 +1,6 @@
-package client
+package client_test
 
 import (
-	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
@@ -12,14 +11,21 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Mic92/niks3/client"
 	"github.com/Mic92/niks3/server/signing"
 )
 
 func TestUpstreamRequiresExactSignedAvailableObject(t *testing.T) {
+	t.Parallel()
+
 	const path = "/nix/store/00000000000000000000000000000000-hello"
 	const narHash = "sha256:0000000000000000000000000000000000000000000000000000"
 	const ref = "/nix/store/11111111111111111111111111111111-lib"
-	info := &PathInfo{NarHash: Hash{hash: narHash}, NarSize: 1024, References: []string{ref}}
+	var hash client.Hash
+	if err := hash.UnmarshalJSON([]byte(fmt.Sprintf("%q", narHash))); err != nil {
+		t.Fatal(err)
+	}
+	info := &client.PathInfo{NarHash: hash, NarSize: 1024, References: []string{ref}}
 	public, private, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +54,8 @@ func TestUpstreamRequiresExactSignedAvailableObject(t *testing.T) {
 		{"undownloadable", narinfo, http.StatusNotFound, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, ".narinfo"):
@@ -64,12 +72,7 @@ func TestUpstreamRequiresExactSignedAvailableObject(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			filter := &upstreamFilter{
-				stores: []*url.URL{store},
-				keys:   map[string]ed25519.PublicKey{"upstream": public},
-				http:   s.Client(),
-			}
-			if got := filter.contains(context.Background(), path, info); got != tc.want {
+			if got := client.UpstreamContains(t.Context(), store, public, s.Client(), path, info); got != tc.want {
 				t.Fatalf("available = %v, want %v", got, tc.want)
 			}
 		})
@@ -77,7 +80,9 @@ func TestUpstreamRequiresExactSignedAvailableObject(t *testing.T) {
 }
 
 func TestLocalClosureBridgesExternalDependencies(t *testing.T) {
-	paths := map[string]*PathInfo{
+	t.Parallel()
+
+	paths := map[string]*client.PathInfo{
 		"local-root":    {References: []string{"upstream", "local-leaf"}},
 		"upstream":      {References: []string{"upstream-peer", "local-leaf"}},
 		"upstream-peer": {References: []string{"upstream", "other-leaf"}},
@@ -85,7 +90,7 @@ func TestLocalClosureBridgesExternalDependencies(t *testing.T) {
 		"other-leaf":    {},
 	}
 	external := map[string]bool{"upstream": true, "upstream-peer": true}
-	roots, graph := localClosure([]string{"local-root", "upstream"}, paths, external)
+	roots, graph := client.LocalClosure([]string{"local-root", "upstream"}, paths, external)
 	if !slices.Equal(roots, []string{"local-root", "other-leaf", "local-leaf"}) {
 		t.Fatalf("upload roots: %v", roots)
 	}
