@@ -74,7 +74,8 @@ Required repository configuration:
 - GitHub release build jobs hold `checks: write` and keep one check run per
   system (`release progress / <system>`) updated with the current target, check
   count or phase, because GitHub serves job logs only after a job ends. Follow
-  it with `gh api repos/OWNER/NAME/commits/SHA/check-runs --jq '.check_runs[] | select(.name | startswith("release progress")) | [.name, .status, .output.title]'`.
+  it with `gh api repos/OWNER/NAME/commits/SHA/check-runs --jq
+  '.check_runs[] | select(.name | startswith("release progress")) | [.name, .status, .output.title]'`.
   The token never reaches Nix; a killed job leaves its check run in progress.
 - Native flake checks whose outputs are already built inventory roots (for
   example `checks = self.packages // { ... }`) are not built a second time; only
@@ -104,11 +105,15 @@ Required repository configuration:
 - Every job reads and publishes through the public HTTPS Niks3 URL. The aarch64
   Linux retention job runs on braco, which executes one job at a time: it queues
   behind other repositories' aarch64 jobs.
-- Schedules keep their cadence (release channels nightly, input updates every six
-  hours) but start at a per-repository offset derived from a SHA-256 of
-  `owner/name`: release channels at a minute of the UTC day (00:00-23:59), input updates at a
-  minute in each six-hour slot starting at hour 0-5 UTC. The offset is stable, so
-  repositories no longer fire in the same minute.
+- Schedules keep their cadence (release channels nightly unless overridden by
+  optional `releaseCron`, input updates every six hours) and start at a
+  per-repository offset derived from a SHA-256 of `owner/name`: release
+  channels at a minute of the UTC day (00:00-23:59), input updates at a
+  minute in each six-hour slot starting at hour 0-5 UTC. The offset is stable,
+  so repositories no longer fire in the same minute. Optional
+  `releasePushPaths` restricts `release-channels.yml` push triggers to matching
+  paths (for example `flake.nix`, `flake.lock`, and `ci/channels.json` when
+  changed-package workflows cover leaf merges).
 - On Forgejo, `UPDATE_TOKEN` belongs to the restricted `flakey-updater` account. A
   restricted account has no implicit repository access (the API answers 404), so
   the owner must grant it write access to this repository once, with an admin
