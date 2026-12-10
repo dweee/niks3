@@ -7,6 +7,11 @@
   "submodules": false,
   "integrationInventory": false,
   "excludedSystems": [],
+  "inputCheckWorkflows": [
+    "release-channels.yml",
+    "others-actions.yml",
+    "darwin-actions.yml"
+  ],
   "targets": {
     "aarch64-darwin": [
       {
