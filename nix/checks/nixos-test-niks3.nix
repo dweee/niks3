@@ -587,9 +587,11 @@ testers.runNixOSTest {
     EOF
     """)
     retained = builder.succeed("nix-build /tmp/retain-drv.nix --no-out-link").strip()
-    builder.succeed(f"test -n \"$(ls -A {roots})\"")
+    # The post-build hook's send can time out before the daemon finishes
+    # enqueueing on a slow (emulated) builder, so nix-build may return first.
+    builder.wait_until_succeeds(f"test -n \"$(ls -A {roots})\"", timeout=60)
     # The derivation entry queued with the output holds it until it is pushed.
-    builder.succeed(f"test -n \"$(ls -A {holds})\"")
+    builder.wait_until_succeeds(f"test -n \"$(ls -A {holds})\"", timeout=60)
     builder.fail(f"nix-store --delete {retained}")
 
     server.systemctl("start niks3.service")
