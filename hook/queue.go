@@ -134,6 +134,7 @@ func (q *Queue) Enqueue(paths []string) error {
 			queued = append(queued, p)
 		}
 		paths = queued
+		q.holdOutputs(paths)
 	}
 
 	return q.enqueue(paths)
@@ -260,6 +261,27 @@ func (q *Queue) Close() error {
 	}
 
 	return nil
+}
+
+// holdOutputs retains the outputs queued together with a derivation entry
+// until the entry has been pushed (see gcRoots.hold). The entry is optional,
+// like its root: when an output cannot be held the entry stays queued and
+// the build trace may be lost if the output is collected first, but nothing
+// is held back from the outputs.
+func (q *Queue) holdOutputs(paths []string) {
+	for _, entry := range paths {
+		if _, isDrv := drvEntry(entry); !isDrv {
+			continue
+		}
+		for _, output := range paths {
+			if _, isDrv := drvEntry(output); isDrv {
+				continue
+			}
+			if err := q.roots.hold(output, entry); err != nil {
+				slog.Warn("Not holding output for its derivation entry", "entry", entry, "output", output, "error", err)
+			}
+		}
+	}
 }
 
 func (q *Queue) enqueue(paths []string) error {

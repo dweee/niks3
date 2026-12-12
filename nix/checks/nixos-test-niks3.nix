@@ -565,7 +565,9 @@ testers.runNixOSTest {
     builder.succeed("test $(stat -c %u /var/lib/private/niks3-hook/upload-queue.db) -ne 0")
 
     roots = "/var/lib/private/niks3-hook/gcroots"
+    holds = "/var/lib/private/niks3-hook/gcroot-holds"
     builder.succeed(f"test -z \"$(ls -A {roots})\"")
+    builder.succeed(f"test -z \"$(ls -A {holds})\"")
 
     print("Post-build-hook pipeline test passed!")
 
@@ -586,11 +588,14 @@ testers.runNixOSTest {
     """)
     retained = builder.succeed("nix-build /tmp/retain-drv.nix --no-out-link").strip()
     builder.succeed(f"test -n \"$(ls -A {roots})\"")
+    # The derivation entry queued with the output holds it until it is pushed.
+    builder.succeed(f"test -n \"$(ls -A {holds})\"")
     builder.fail(f"nix-store --delete {retained}")
 
     server.systemctl("start niks3.service")
     server.wait_for_unit("niks3.service")
     builder.wait_until_succeeds(f"test -z \"$(ls -A {roots})\"", timeout=120)
+    builder.wait_until_succeeds(f"test -z \"$(ls -A {holds})\"", timeout=30)
     builder.succeed(f"nix-store --delete {retained}")
 
     print("GC root test passed!")

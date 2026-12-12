@@ -18,8 +18,11 @@ import (
 // The indirect registration is owned by Nix; the queue never writes gcroots/auto.
 type gcRoots struct {
 	directory string
-	command   func(context.Context, string, ...string) error
-	stat      func(string) (os.FileInfo, error)
+	// holds keeps the outputs of a build alive until the <drv>^* entry queued
+	// with them has been pushed, see hold.
+	holds   string
+	command func(context.Context, string, ...string) error
+	stat    func(string) (os.FileInfo, error)
 }
 
 var outputPathPattern = regexp.MustCompile(`^/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[a-zA-Z0-9+._?=-]+$`)
@@ -122,7 +125,12 @@ func openQueueWithRoots(dbPath string, command func(context.Context, string, ...
 			return nil
 		}
 	}
-	q.roots = &gcRoots{directory: filepath.Join(filepath.Dir(q.path), "gcroots"), command: command, stat: stat}
+	q.roots = &gcRoots{
+		directory: filepath.Join(filepath.Dir(q.path), "gcroots"),
+		holds:     filepath.Join(filepath.Dir(q.path), "gcroot-holds"),
+		command:   command,
+		stat:      stat,
+	}
 	if err := q.restoreRoots(); err != nil {
 		_ = q.Close()
 
@@ -137,6 +145,11 @@ func (r *gcRoots) path(output string) string {
 }
 
 func (r *gcRoots) register(output string) error {
+	return r.registerAt(r.path(output), output)
+}
+
+// registerAt roots entry at the link root.
+func (r *gcRoots) registerAt(root, output string) error {
 	if err := validateEntry(output); err != nil {
 		return err
 	}
@@ -144,7 +157,7 @@ func (r *gcRoots) register(output string) error {
 	if _, err := r.stat(target); err != nil {
 		return fmt.Errorf("checking pending output: %w", err)
 	}
-	if existing, err := os.Readlink(r.path(output)); err == nil && existing != target {
+	if existing, err := os.Readlink(root); err == nil && existing != target {
 		return fmt.Errorf("unexpected pending root target: %q", existing)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("checking pending root: %w", err)
@@ -157,7 +170,7 @@ func (r *gcRoots) register(output string) error {
 		// roots the .drv itself. No jobs, builders or substituters: it must
 		// never build or fetch.
 		return r.command(ctx, "nix", "--extra-experimental-features", "nix-command", "build",
-			"--out-link", r.path(output), "--max-jobs", "0", "--builders", "",
+			"--out-link", root, "--max-jobs", "0", "--builders", "",
 			"--option", "substitute", "false", "--", drv)
 	}
 
@@ -165,10 +178,65 @@ func (r *gcRoots) register(output string) error {
 	// with Nix's GC. Disable local builds, remote builders, and substitution so
 	// recovery/enqueueing can never build or fetch a missing store path.
 	return r.command(ctx, "nix-store", "--option", "max-jobs", "0", "--option", "builders", "",
-		"--option", "substitute", "false", "--add-root", r.path(output), "--indirect", "--realise", output)
+		"--option", "substitute", "false", "--add-root", root, "--indirect", "--realise", output)
+}
+
+// holdName is the link that keeps output alive for the derivation entry. A
+// store base name has no '@'.
+func holdName(output, entry string) string {
+	return filepath.Base(output) + "@" + filepath.Base(entry)
+}
+
+// hold retains output until the derivation entry leaves the queue.
+//
+// A <drv>^* entry is pushed from the outputs in the store: its realisations
+// are read from them. The outputs are queued on their own as well and are
+// released once uploaded, which can happen before the entry's push has
+// succeeded, such as when the batch failed and was retried path by path. A
+// garbage collection between the two would take the outputs and with them
+// the realisations, and the entry would then be dropped as done.
+func (r *gcRoots) hold(output, entry string) error {
+	if err := r.registerAt(filepath.Join(r.holds, holdName(output, entry)), output); err != nil {
+		return fmt.Errorf("holding output for derivation: %w", err)
+	}
+
+	return nil
+}
+
+// release drops the holds of a derivation entry.
+func (r *gcRoots) release(entry string) error {
+	files, err := os.ReadDir(r.holds)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading output holds: %w", err)
+	}
+	suffix := "@" + filepath.Base(entry)
+	for _, file := range files {
+		if !strings.HasSuffix(file.Name(), suffix) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(r.holds, file.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing output hold: %w", err)
+		}
+	}
+
+	return nil
 }
 
 func (r *gcRoots) remove(output string) error {
+	if err := r.removeRoot(output); err != nil {
+		return err
+	}
+	if _, isDrv := drvEntry(output); isDrv {
+		return r.release(output)
+	}
+
+	return nil
+}
+
+func (r *gcRoots) removeRoot(output string) error {
 	root := r.path(output)
 	target, err := os.Readlink(root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -198,6 +266,9 @@ func (q *Queue) restoreRoots() error {
 	}
 	if err := os.Chmod(r.directory, 0o700); err != nil {
 		return fmt.Errorf("protecting pending roots directory: %w", err)
+	}
+	if err := os.MkdirAll(r.holds, 0o700); err != nil {
+		return fmt.Errorf("creating output holds directory: %w", err)
 	}
 	entries, err := os.ReadDir(r.directory)
 	if err != nil {
@@ -261,6 +332,28 @@ func (q *Queue) restoreRoots() error {
 		}
 		if err := q.enqueue([]string{p}); err != nil {
 			return err
+		}
+	}
+
+	return r.pruneHolds(pending)
+}
+
+// pruneHolds drops the holds of entries that are no longer queued, which an
+// interrupted removal can leave behind.
+func (r *gcRoots) pruneHolds(pending map[string]struct{}) error {
+	files, err := os.ReadDir(r.holds)
+	if err != nil {
+		return fmt.Errorf("reading output holds: %w", err)
+	}
+	for _, file := range files {
+		output, entry, found := strings.Cut(file.Name(), "@")
+		if _, queued := pending["/nix/store/"+entry]; found && queued {
+			if target, err := os.Readlink(filepath.Join(r.holds, file.Name())); err == nil && target == "/nix/store/"+output {
+				continue
+			}
+		}
+		if err := os.Remove(filepath.Join(r.holds, file.Name())); err != nil {
+			return fmt.Errorf("removing stale output hold: %w", err)
 		}
 	}
 
