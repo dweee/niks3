@@ -2,6 +2,8 @@ package hook
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -181,11 +183,31 @@ func (r *gcRoots) registerAt(root, output string) error {
 		"--option", "substitute", "false", "--add-root", root, "--indirect", "--realise", output)
 }
 
-// holdName is the link that keeps output alive for the derivation entry. A
-// store base name has no '@'.
-func holdName(output, entry string) string {
-	return filepath.Base(output) + "@" + filepath.Base(entry)
+// nameHash is the fixed-length stand-in for a store base name in a hold's file
+// name. A store name can be 211 bytes long, so two of them do not fit in the
+// 255 bytes a file name may have.
+func nameHash(path string) string {
+	sum := sha256.Sum256([]byte(filepath.Base(path)))
+
+	return hex.EncodeToString(sum[:])
 }
+
+// holdPrefix starts the name of every hold of a derivation entry.
+func holdPrefix(entry string) string {
+	return nameHash(entry) + holdSeparator
+}
+
+// holdName is the link that keeps output alive for the derivation entry:
+// <sha256 of the entry's base name>-<sha256 of the output's base name>, 129
+// bytes whatever the store names. The link's target names the output, which is
+// how startup pruning checks it. Holds named any other way, such as the
+// <output>@<entry> of an earlier development version, are not recognised and
+// are pruned at startup.
+func holdName(output, entry string) string {
+	return holdPrefix(entry) + nameHash(output)
+}
+
+const holdSeparator = "-"
 
 // hold retains output until the derivation entry leaves the queue.
 //
@@ -212,9 +234,9 @@ func (r *gcRoots) release(entry string) error {
 	if err != nil {
 		return fmt.Errorf("reading output holds: %w", err)
 	}
-	suffix := "@" + filepath.Base(entry)
+	prefix := holdPrefix(entry)
 	for _, file := range files {
-		if !strings.HasSuffix(file.Name(), suffix) {
+		if !strings.HasPrefix(file.Name(), prefix) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(r.holds, file.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -345,10 +367,17 @@ func (r *gcRoots) pruneHolds(pending map[string]struct{}) error {
 	if err != nil {
 		return fmt.Errorf("reading output holds: %w", err)
 	}
+	queued := make(map[string]struct{}, len(pending))
+	for entry := range pending {
+		if _, isDrv := drvEntry(entry); isDrv {
+			queued[nameHash(entry)] = struct{}{}
+		}
+	}
 	for _, file := range files {
-		output, entry, found := strings.Cut(file.Name(), "@")
-		if _, queued := pending["/nix/store/"+entry]; found && queued {
-			if target, err := os.Readlink(filepath.Join(r.holds, file.Name())); err == nil && target == "/nix/store/"+output {
+		entry, output, found := strings.Cut(file.Name(), holdSeparator)
+		if _, ok := queued[entry]; found && ok {
+			if target, err := os.Readlink(filepath.Join(r.holds, file.Name())); err == nil &&
+				validateOutputPath(target) == nil && nameHash(target) == output {
 				continue
 			}
 		}
