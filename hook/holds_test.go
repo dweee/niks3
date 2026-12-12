@@ -122,6 +122,28 @@ func TestFailedTraceDoesNotBlockItsOutputs(t *testing.T) {
 	requireRoot(t, f, output, false)
 }
 
+// Holds are created before the roots, so an entry that cannot be rooted must
+// not leave holds behind in the running process.
+func TestUnrootableTraceLeavesNoHolds(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	drv, output := fixtureDrv("built"), fixtureOutput("built")
+	f.failPath = drv
+	if err := q.Enqueue(QueueEntries(output, drv)); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := q.FetchBatch(10)
+	if !reflect.DeepEqual(got, []string{output}) {
+		t.Fatalf("queue = %v, want only the output", got)
+	}
+	holds, err := os.ReadDir(q.roots.holds)
+	if err != nil || len(holds) != 0 {
+		t.Fatalf("holds = %v, err = %v, want none", holds, err)
+	}
+}
+
 // Restarting with the trace still queued keeps its outputs held, and pushing
 // it later releases them.
 func TestHeldOutputsSurviveRestartAndReleaseWithTheirTrace(t *testing.T) {
@@ -279,5 +301,70 @@ func TestStartupPrunesUnrecognisedHolds(t *testing.T) {
 	}
 	if !f.retained(output) {
 		t.Fatal("the current hold was pruned with it")
+	}
+}
+
+// processDied stands in for the hook process being killed.
+type processDied struct{}
+
+// A process that dies part-way through Enqueue must never leave a state the
+// next start recovers into a queued derivation entry whose outputs are not
+// held for it: a failed trace push followed by a successful output-only push
+// would release the outputs' last root and let GC take them before the trace
+// retries.
+func TestInterruptedEnqueueRetainsOutputForRecoveredTrace(t *testing.T) {
+	t.Parallel()
+	drv, output := fixtureDrv("crash"), fixtureOutput("crash")
+	entry := drv + "^*"
+
+	for die := 1; ; die++ {
+		f := newRootFixture(t)
+		q := f.open(t)
+		var calls int
+		f.before = func(string) {
+			calls++
+			if calls == die {
+				panic(processDied{})
+			}
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, died := r.(processDied); !died {
+						panic(r)
+					}
+				}
+			}()
+			_ = q.Enqueue(QueueEntries(output, drv))
+		}()
+		if calls < die {
+			return // Enqueue finished without reaching this point: all of them were covered.
+		}
+		f.before = nil
+		if err := q.Close(); err != nil {
+			t.Fatal(err)
+		}
+		q = f.open(t)
+
+		paths, err := q.FetchBatch(10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(paths, entry) || !slices.Contains(paths, output) {
+			continue // The entry was never queued: nothing to push, nothing to retain.
+		}
+		w := NewWorker(q, func(_ context.Context, paths []string) ([]string, error) {
+			if len(paths) > 1 || paths[0] == entry {
+				return nil, errors.New("temporary trace push failure")
+			}
+
+			return paths, nil
+		}, 10, nil)
+		w.step(context.Background())
+
+		f.collect(output)
+		if _, err := f.stat(output); err != nil {
+			t.Fatalf("death at root command %d: the recovered trace entry lost its output: %v", die, err)
+		}
 	}
 }

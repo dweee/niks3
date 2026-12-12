@@ -21,11 +21,12 @@ the cache.
 
 ## Reproductions
 
-1. **Two outputs, one trace.** Push build B (output `b`), then build A (output
-   `a`) of the same derivation, so the trace names `a`. Both narinfos refer to
-   the trace; the trace refers to neither. Expire A's closure and run GC: A's
-   narinfo and NAR are deleted, B keeps the trace alive, and the trace still
-   names `a`, which is no longer in the cache.
+1. **Two outputs, one trace.** Push build A (output `a`) first, then build B
+   (output `b`) of the same derivation. B's push finds the live `.doi` and
+   reuses it, so the trace keeps naming `a`. Both narinfos refer to the trace;
+   the trace refers to neither. Expire A's closure while B's stays live and run
+   GC: A's narinfo and NAR are collected, B keeps the trace alive, and the trace
+   still names `a`, which is no longer in the cache.
 1. **Legacy trace.** A `.doi` published by an older client names output A and
    has no reverse reference to A's narinfo. A newer client then pushes output
    B under the same key. The trace still points at A (or at B, with the older
