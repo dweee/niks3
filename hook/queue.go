@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -108,19 +109,31 @@ func (q *Queue) Enqueue(paths []string) error {
 		return errors.New("queue is closed")
 	}
 
+	paths = normalizeEntries(paths)
+
 	if q.roots != nil {
 		for _, p := range paths {
-			if err := validateOutputPath(p); err != nil {
+			if err := validateEntry(p); err != nil {
 				return err
 			}
 		}
+		queued := paths[:0:0]
 		for _, p := range paths {
 			if err := q.roots.register(p); err != nil {
+				if _, isDrv := drvEntry(p); isDrv {
+					// The derivation only adds its realisations: it must not
+					// cost the build's outputs their place in the queue.
+					slog.Warn("Not queueing derivation outputs: cannot retain the derivation", "entry", p, "error", err)
+
+					continue
+				}
 				// Keep any roots already created: startup recovery will enqueue
 				// them even if this batch's database transaction never happens.
 				return err
 			}
+			queued = append(queued, p)
 		}
+		paths = queued
 	}
 
 	return q.enqueue(paths)
@@ -176,7 +189,7 @@ func (q *Queue) Remove(paths []string) error {
 		// would leave every published output rooted and queued forever.
 		outputs := paths[:0:0]
 		for _, p := range paths {
-			if validateOutputPath(p) == nil {
+			if validateEntry(p) == nil {
 				outputs = append(outputs, p)
 			}
 		}

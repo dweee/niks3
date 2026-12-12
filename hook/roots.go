@@ -31,6 +31,65 @@ func validateOutputPath(path string) error {
 	return nil
 }
 
+// drvOutputs marks a queue entry for all realisations of a derivation:
+// <drv>^*. The hook queues it next to a build's outputs so that the
+// realisations are pushed even when the outputs are cached already.
+const drvOutputs = "^*"
+
+// drvEntry returns the .drv of a <drv>^* entry.
+func drvEntry(entry string) (string, bool) {
+	drv, ok := strings.CutSuffix(entry, drvOutputs)
+	if !ok || !strings.HasSuffix(drv, ".drv") {
+		return "", false
+	}
+
+	return drv, true
+}
+
+// rootTarget is the store path that keeps a queue entry uploadable: the
+// output itself, or the .drv of <drv>^*, which the upload reads to find the
+// realisations.
+func rootTarget(entry string) string {
+	if drv, ok := drvEntry(entry); ok {
+		return drv
+	}
+
+	return entry
+}
+
+// validateEntry accepts a canonical output path or <drv>^* of a canonical .drv.
+func validateEntry(entry string) error {
+	if drv, ok := drvEntry(entry); ok {
+		if !outputPathPattern.MatchString(drv) {
+			return fmt.Errorf("expected canonical store derivation path: %q", entry)
+		}
+
+		return nil
+	}
+
+	return validateOutputPath(entry)
+}
+
+// normalizeEntries queues the outputs of a derivation, <drv>^out and the
+// like, as <drv>^*, and drops duplicates.
+func normalizeEntries(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+
+	for _, p := range paths {
+		if drv, _, found := strings.Cut(p, "^"); found && strings.HasSuffix(drv, ".drv") {
+			p = drv + drvOutputs
+		}
+
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+
+	return out
+}
+
 // OpenQueueWithRoots opens the persistent upload queue and retains each pending
 // output against Nix GC. Existing queue entries and roots left by an interrupted
 // enqueue/removal are reconciled before the server can acknowledge new work.
@@ -77,19 +136,29 @@ func (r *gcRoots) path(output string) string {
 }
 
 func (r *gcRoots) register(output string) error {
-	if err := validateOutputPath(output); err != nil {
+	if err := validateEntry(output); err != nil {
 		return err
 	}
-	if _, err := r.stat(output); err != nil {
+	target := rootTarget(output)
+	if _, err := r.stat(target); err != nil {
 		return fmt.Errorf("checking pending output: %w", err)
 	}
-	if target, err := os.Readlink(r.path(output)); err == nil && target != output {
-		return fmt.Errorf("unexpected pending root target: %q", target)
+	if existing, err := os.Readlink(r.path(output)); err == nil && existing != target {
+		return fmt.Errorf("unexpected pending root target: %q", existing)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("checking pending root: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	if drv, ok := drvEntry(output); ok {
+		// nix-store --realise would build a .drv; nix build (Nix >= 2.15, Lix)
+		// roots the .drv itself. No jobs, builders or substituters: it must
+		// never build or fetch.
+		return r.command(ctx, "nix", "--extra-experimental-features", "nix-command", "build",
+			"--out-link", r.path(output), "--max-jobs", "0", "--builders", "",
+			"--option", "substitute", "false", "--", drv)
+	}
 
 	// Realisation is only used to register an already valid output atomically
 	// with Nix's GC. Disable local builds, remote builders, and substitution so
@@ -107,7 +176,7 @@ func (r *gcRoots) remove(output string) error {
 	if err != nil {
 		return fmt.Errorf("checking completed root: %w", err)
 	}
-	if target != output {
+	if target != rootTarget(output) {
 		return fmt.Errorf("unexpected completed root target: %q", target)
 	}
 	if err := os.Remove(root); err != nil {
@@ -149,20 +218,20 @@ func (q *Queue) restoreRoots() error {
 	}
 	for _, entry := range entries {
 		p := "/nix/store/" + entry.Name()
-		if err := validateOutputPath(p); err != nil {
+		if err := validateEntry(p); err != nil {
 			return err
 		}
 		target, err := os.Readlink(r.path(p))
-		if err != nil || target != p {
+		if err != nil || target != rootTarget(p) {
 			return fmt.Errorf("unexpected persisted GC root: %q", r.path(p))
 		}
 		pending[p] = struct{}{}
 	}
 	for p := range pending {
-		if err := validateOutputPath(p); err != nil {
+		if err := validateEntry(p); err != nil {
 			return err
 		}
-		if _, err := r.stat(p); errors.Is(err, os.ErrNotExist) {
+		if _, err := r.stat(rootTarget(p)); errors.Is(err, os.ErrNotExist) {
 			// Explicitly handle outputs lost before the queue was upgraded, or
 			// invalidated outside Nix. A permission/transient error is not loss.
 			if err := q.remove([]string{p}); err != nil {

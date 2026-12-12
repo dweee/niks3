@@ -125,3 +125,21 @@ func UpstreamContains(ctx context.Context, store *url.URL, key ed25519.PublicKey
 func LocalClosure(roots []string, paths map[string]*PathInfo, external map[string]bool) ([]string, map[string]*PathInfo) {
 	return localClosure(roots, paths, external)
 }
+
+// GenerateNarinfoContent re-exports generateNarinfoContent for the external test package.
+var GenerateNarinfoContent = generateNarinfoContent //nolint:gochecknoglobals // test-only re-export
+
+// ParseRealisationsJSON re-exports parseRealisationsJSON for the external test package.
+var ParseRealisationsJSON = parseRealisationsJSON //nolint:gochecknoglobals // test-only re-export
+
+// RealisationInstallable re-exports realisationInstallable for the external test package.
+var RealisationInstallable = realisationInstallable //nolint:gochecknoglobals // test-only re-export
+
+// FloatingInstallable re-exports floatingInstallable for the external test package.
+var FloatingInstallable = floatingInstallable //nolint:gochecknoglobals // test-only re-export
+
+// WithFixedOutputs re-exports withFixedOutputs for the external test package.
+var WithFixedOutputs = withFixedOutputs //nolint:gochecknoglobals // test-only re-export
+
+// QueryRealisationInfo re-exports queryRealisationInfo for the external test package.
+var QueryRealisationInfo = queryRealisationInfo //nolint:gochecknoglobals // test-only re-export
