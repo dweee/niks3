@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -243,10 +244,20 @@ func (q *Queue) restoreRoots() error {
 
 			continue
 		} else if err != nil {
-			return fmt.Errorf("checking persisted output: %w", err)
+			if _, isDrv := drvEntry(p); !isDrv {
+				return fmt.Errorf("checking persisted output: %w", err)
+			}
+			// Not proof that the derivation is gone: leave it queued.
 		}
 		if err := r.register(p); err != nil {
-			return err
+			if _, isDrv := drvEntry(p); !isDrv {
+				return err
+			}
+			// A derivation only adds its realisations. It was rooted when the
+			// queue took it, and the worker drops it once it is really gone;
+			// neither it nor Nix being unable to register it right now may
+			// keep the outputs from being served and uploaded.
+			slog.Warn("Cannot retain a queued derivation, keeping it unrooted", "entry", p, "error", err)
 		}
 		if err := q.enqueue([]string{p}); err != nil {
 			return err

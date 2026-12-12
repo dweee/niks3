@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -526,5 +527,66 @@ func TestOnlyDerivationOutputEntriesAreAcceptedForDerivations(t *testing.T) {
 			t.Fatalf("accepted %q", invalid)
 		}
 		requireQueueCount(t, q, 0)
+	}
+}
+
+// Roots for build traces are optional, at startup as when enqueueing.
+func TestStartupSurvivesDerivationRootFailure(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	drv, output := fixtureDrv("built"), fixtureOutput("built")
+	if err := q.Enqueue(QueueEntries(output, drv)); err != nil {
+		t.Fatal(err)
+	}
+	_ = q.Close()
+
+	f.failPath = drv
+	reopened, err := openQueueWithRoots(f.db, f.command, f.stat)
+	if err != nil {
+		t.Fatalf("a derivation that cannot be rooted keeps the queue from opening: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	// The entry stays queued; it was rooted when it was accepted.
+	requireQueueCount(t, reopened, 2)
+	requireRoot(t, f, output, true)
+}
+
+// The same for a root whose derivation Nix cannot inspect right now.
+func TestStartupSurvivesUnreadableDerivation(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	drv, output := fixtureDrv("built"), fixtureOutput("built")
+	if err := q.Enqueue(QueueEntries(output, drv)); err != nil {
+		t.Fatal(err)
+	}
+	_ = q.Close()
+
+	f.statErrs[drv] = fs.ErrPermission
+	reopened, err := openQueueWithRoots(f.db, f.command, f.stat)
+	if err != nil {
+		t.Fatalf("an unreadable derivation keeps the queue from opening: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	requireQueueCount(t, reopened, 2)
+}
+
+// An output that cannot be rooted still blocks the batch and startup.
+func TestStartupStillFailsWhenAnOutputCannotBeRooted(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	output := fixtureOutput("built")
+	if err := q.Enqueue([]string{output}); err != nil {
+		t.Fatal(err)
+	}
+	_ = q.Close()
+
+	f.failPath = output
+	if reopened, err := openQueueWithRoots(f.db, f.command, f.stat); err == nil {
+		_ = reopened.Close()
+
+		t.Fatal("opened a queue with an output that cannot be rooted")
 	}
 }
