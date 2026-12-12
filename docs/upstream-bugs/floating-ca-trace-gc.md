@@ -26,7 +26,7 @@ the cache.
    the trace; the trace refers to neither. Expire A's closure and run GC: A's
    narinfo and NAR are deleted, B keeps the trace alive, and the trace still
    names `a`, which is no longer in the cache.
-2. **Legacy trace.** A `.doi` published by an older client names output A and
+1. **Legacy trace.** A `.doi` published by an older client names output A and
    has no reverse reference to A's narinfo. A newer client then pushes output
    B under the same key. The trace still points at A (or at B, with the older
    record's references gone), and once A's closure is collected the trace names
