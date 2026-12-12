@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,19 +109,32 @@ func (q *Queue) Enqueue(paths []string) error {
 		return errors.New("queue is closed")
 	}
 
+	paths = normalizeEntries(paths)
+
 	if q.roots != nil {
 		for _, p := range paths {
-			if err := validateOutputPath(p); err != nil {
+			if err := validateEntry(p); err != nil {
 				return err
 			}
 		}
+		queued := paths[:0:0]
 		for _, p := range paths {
 			if err := q.roots.register(p); err != nil {
+				if _, isDrv := drvEntry(p); isDrv {
+					// The derivation only adds its realisations: it must not
+					// cost the build's outputs their place in the queue.
+					slog.Warn("Not queueing derivation outputs: cannot retain the derivation", "entry", p, "error", err)
+
+					continue
+				}
 				// Keep any roots already created: startup recovery will enqueue
 				// them even if this batch's database transaction never happens.
 				return err
 			}
+			queued = append(queued, p)
 		}
+		paths = queued
+		q.holdOutputs(paths)
 	}
 
 	return q.enqueue(paths)
@@ -176,7 +190,7 @@ func (q *Queue) Remove(paths []string) error {
 		// would leave every published output rooted and queued forever.
 		outputs := paths[:0:0]
 		for _, p := range paths {
-			if validateOutputPath(p) == nil {
+			if validateEntry(p) == nil {
 				outputs = append(outputs, p)
 			}
 		}
@@ -247,6 +261,27 @@ func (q *Queue) Close() error {
 	}
 
 	return nil
+}
+
+// holdOutputs retains the outputs queued together with a derivation entry
+// until the entry has been pushed (see gcRoots.hold). The entry is optional,
+// like its root: when an output cannot be held the entry stays queued and
+// the build trace may be lost if the output is collected first, but nothing
+// is held back from the outputs.
+func (q *Queue) holdOutputs(paths []string) {
+	for _, entry := range paths {
+		if _, isDrv := drvEntry(entry); !isDrv {
+			continue
+		}
+		for _, output := range paths {
+			if _, isDrv := drvEntry(output); isDrv {
+				continue
+			}
+			if err := q.roots.hold(output, entry); err != nil {
+				slog.Warn("Not holding output for its derivation entry", "entry", entry, "output", output, "error", err)
+			}
+		}
+	}
 }
 
 func (q *Queue) enqueue(paths []string) error {
