@@ -184,12 +184,7 @@ func prepareClosures(topLevelPaths []string, pathInfos, graph map[string]*PathIn
 
 		for realisationKey, realisation := range realisations {
 			if realisation.OutPath == filepath.Base(storePath) {
-				// The trace names this output, so GC must keep the narinfo for as
-				// long as it keeps the trace. Builds of one floating derivation can
-				// differ and share the trace's key: it is kept alive by the narinfo
-				// of every build that pushed it, and without this reference it would
-				// outlive the narinfo of the output it names.
-				parts = append(parts, ObjectWithRefs{Key: realisationKey, Type: ObjectTypeRealisation, Refs: []string{hash + ".narinfo"}})
+				parts = append(parts, ObjectWithRefs{Key: realisationKey, Type: ObjectTypeRealisation, Refs: []string{}})
 			}
 		}
 
