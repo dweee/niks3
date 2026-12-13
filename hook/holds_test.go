@@ -144,6 +144,38 @@ func TestUnrootableTraceLeavesNoHolds(t *testing.T) {
 	}
 }
 
+// Submitting a batch again while the trace's root cannot be registered must
+// not release the holds of the first submission: that trace is still queued,
+// and its retry reads the realisations from the outputs.
+func TestFailedDuplicateEnqueueKeepsHoldsOfQueuedTrace(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	drv, output := fixtureDrv("duplicate"), fixtureOutput("duplicate")
+	entry := drv + "^*"
+	batch := QueueEntries(output, drv)
+	if err := q.Enqueue(batch); err != nil {
+		t.Fatal(err)
+	}
+	f.failPath = drv
+	if err := q.Enqueue(batch); err != nil {
+		t.Fatal(err)
+	}
+	worker := NewWorker(q, func(_ context.Context, paths []string) ([]string, error) {
+		if slices.Contains(paths, entry) {
+			return nil, errors.New("temporary trace push failure")
+		}
+
+		return paths, nil
+	}, 10, nil)
+	worker.step(context.Background())
+	requireQueueCount(t, q, 1)
+	f.collect(output)
+	if _, err := f.stat(output); err != nil {
+		t.Fatalf("hold of the queued trace vanished before its retry: %v", err)
+	}
+}
+
 // Restarting with the trace still queued keeps its outputs held, and pushing
 // it later releases them.
 func TestHeldOutputsSurviveRestartAndReleaseWithTheirTrace(t *testing.T) {

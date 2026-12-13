@@ -10,7 +10,9 @@ trades one problem for another (see below).
 A build trace is stored under `build-trace-v2/<drv>/<output>.doi`. Two builds of
 one floating content-addressed derivation can produce different output paths
 (different machines, a non-reproducible build). They share the key, so the
-server keeps one trace: whichever was pushed last names its output.
+server keeps one trace. While the first trace is live, a later push of the same
+key reuses it, so the trace keeps naming the output of the build that created
+it (A), not the output of the build that pushed afterwards (B).
 
 GC decides what to keep from references. The narinfo of each build refers to
 the trace, but the trace refers to nothing. When the closure holding build A
@@ -29,9 +31,11 @@ the cache.
    still names `a`, which is no longer in the cache.
 1. **Legacy trace.** A `.doi` published by an older client names output A and
    has no reverse reference to A's narinfo. A newer client then pushes output
-   B under the same key. The trace still points at A (or at B, with the older
-   record's references gone), and once A's closure is collected the trace names
-   a path that no longer exists.
+   B under the same key; the live trace is reused, so it still names A. Once
+   A's closure is collected (B's narinfo keeps the trace alive), the trace
+   names a path that is no longer in the cache. The missing output is whichever
+   one the retained trace names (here A, the older client's build), not the
+   output of the most recent push.
 
 ## Why the client-side fix was reverted
 

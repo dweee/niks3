@@ -264,6 +264,12 @@ func (q *Queue) rootEntries(paths []string) ([]string, error) {
 	defer func() {
 		for _, p := range paths {
 			if _, isDrv := drvEntry(p); isDrv && !slices.Contains(queued, p) {
+				// An entry that an earlier Enqueue queued or rooted is still
+				// pending: its holds belong to that enqueue and stay until
+				// the entry is pushed, even though this call failed to root it.
+				if q.pending(p) {
+					continue
+				}
 				if err := q.roots.release(p); err != nil {
 					slog.Warn("Cannot release the holds of an entry that was not queued", "entry", p, "error", err)
 				}
@@ -287,6 +293,21 @@ func (q *Queue) rootEntries(paths []string) ([]string, error) {
 	}
 
 	return queued, nil
+}
+
+// pending reports whether an entry is queued or has a root, in which case it
+// will be pushed, or recovered at startup, and still needs its holds.
+func (q *Queue) pending(entry string) bool {
+	if _, err := os.Lstat(q.roots.path(entry)); err == nil {
+		return true
+	}
+	var one int
+	err := q.db.QueryRowContext(context.Background(),
+		"SELECT 1 FROM upload_queue WHERE store_path = ?", entry).Scan(&one)
+
+	// Unknown counts as pending: a hold that stays is pruned at startup, one
+	// that is released cannot be brought back.
+	return !errors.Is(err, sql.ErrNoRows)
 }
 
 // holdOutputs retains the outputs queued together with a derivation entry
