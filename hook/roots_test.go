@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -63,6 +64,13 @@ func (f *rootFixture) stat(path string) (os.FileInfo, error) {
 
 func (f *rootFixture) command(_ context.Context, name string, args ...string) error {
 	output := args[len(args)-1]
+	root := f.root(output)
+	for i, arg := range args {
+		// nix-store --add-root <root> and nix build --out-link <root>.
+		if arg == "--add-root" || arg == "--out-link" {
+			root = args[i+1]
+		}
+	}
 	f.mu.Lock()
 	f.calls = append(f.calls, append([]string{name}, args...))
 	fail := f.failPath == output
@@ -74,7 +82,6 @@ func (f *rootFixture) command(_ context.Context, name string, args ...string) er
 	if fail {
 		return errors.New("synthetic root registration failure")
 	}
-	root := f.root(output)
 	if existing, err := os.Readlink(root); err == nil && existing == output {
 		return nil
 	}
@@ -440,4 +447,146 @@ func TestRootedQueueRemoveSkipsNonOutputClosureMembers(t *testing.T) {
 	}
 	requireQueueCount(t, q, 0)
 	requireRoot(t, f, output, false)
+}
+
+func fixtureDrv(name string) string {
+	return fixtureOutput(name) + ".drv"
+}
+
+func TestDerivationOutputsAreRootedByTheirDrvAndQueuedAsEntry(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	drv, output := fixtureDrv("built"), fixtureOutput("built")
+	entry := drv + "^*"
+	if err := q.Enqueue([]string{drv + "^out", output}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if got, _ := q.FetchBatch(10); !reflect.DeepEqual(got, []string{entry, output}) {
+		t.Fatalf("queue = %v, want [%s %s]", got, entry, output)
+	}
+	if target, err := os.Readlink(f.root(entry)); err != nil || target != drv {
+		t.Fatalf("drv root: target=%q err=%v", target, err)
+	}
+	for _, call := range f.calls {
+		if call[0] != "nix" {
+			continue
+		}
+		joined := strings.Join(call, " ")
+		for _, want := range []string{"--max-jobs 0", "--builders ", "substitute false", "--out-link " + f.root(entry), " -- " + drv} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("drv root command lacks %q: %v", want, call)
+			}
+		}
+	}
+	// Persisted roots are recovered after a restart, entry name included.
+	_ = q.Close()
+	reopened := f.open(t)
+	requireQueueCount(t, reopened, 2)
+}
+
+func TestDerivationRootFailureStillQueuesOutputs(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	drv, output := fixtureDrv("built"), fixtureOutput("built")
+	f.failPath = drv
+	if err := q.Enqueue([]string{drv + "^*", output}); err != nil {
+		t.Fatalf("a derivation that cannot be rooted failed the batch: %v", err)
+	}
+	requireQueueCount(t, q, 1)
+	requireRoot(t, f, output, true)
+	if _, err := os.Lstat(f.root(drv + "^*")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("root left for derivation that failed: %v", err)
+	}
+}
+
+func TestRemoveReleasesDerivationOutputsRoot(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	entry := fixtureDrv("built") + "^*"
+	if err := q.Enqueue([]string{entry}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Remove([]string{entry}); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	requireQueueCount(t, q, 0)
+	if _, err := os.Lstat(f.root(entry)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("derivation root kept: %v", err)
+	}
+}
+
+func TestOnlyDerivationOutputEntriesAreAcceptedForDerivations(t *testing.T) {
+	t.Parallel()
+	for _, invalid := range []string{fixtureDrv("x"), fixtureOutput("x") + "^*", fixtureDrv("x;touch") + "^out", "relative.drv^*"} {
+		f := newRootFixture(t)
+		q := f.open(t)
+		if err := q.Enqueue([]string{invalid}); err == nil {
+			t.Fatalf("accepted %q", invalid)
+		}
+		requireQueueCount(t, q, 0)
+	}
+}
+
+// Roots for build traces are optional, at startup as when enqueueing.
+func TestStartupSurvivesDerivationRootFailure(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	drv, output := fixtureDrv("built"), fixtureOutput("built")
+	if err := q.Enqueue(QueueEntries(output, drv)); err != nil {
+		t.Fatal(err)
+	}
+	_ = q.Close()
+
+	f.failPath = drv
+	reopened, err := openQueueWithRoots(f.db, f.command, f.stat)
+	if err != nil {
+		t.Fatalf("a derivation that cannot be rooted keeps the queue from opening: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	// The entry stays queued; it was rooted when it was accepted.
+	requireQueueCount(t, reopened, 2)
+	requireRoot(t, f, output, true)
+}
+
+// The same for a root whose derivation Nix cannot inspect right now.
+func TestStartupSurvivesUnreadableDerivation(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	drv, output := fixtureDrv("built"), fixtureOutput("built")
+	if err := q.Enqueue(QueueEntries(output, drv)); err != nil {
+		t.Fatal(err)
+	}
+	_ = q.Close()
+
+	f.statErrs[drv] = fs.ErrPermission
+	reopened, err := openQueueWithRoots(f.db, f.command, f.stat)
+	if err != nil {
+		t.Fatalf("an unreadable derivation keeps the queue from opening: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	requireQueueCount(t, reopened, 2)
+}
+
+// An output that cannot be rooted still blocks the batch and startup.
+func TestStartupStillFailsWhenAnOutputCannotBeRooted(t *testing.T) {
+	t.Parallel()
+	f := newRootFixture(t)
+	q := f.open(t)
+	output := fixtureOutput("built")
+	if err := q.Enqueue([]string{output}); err != nil {
+		t.Fatal(err)
+	}
+	_ = q.Close()
+
+	f.failPath = output
+	if reopened, err := openQueueWithRoots(f.db, f.command, f.stat); err == nil {
+		_ = reopened.Close()
+
+		t.Fatal("opened a queue with an output that cannot be rooted")
+	}
 }
