@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -116,9 +115,7 @@ func runSend() error {
 		os.Exit(0)
 	}
 
-	outPaths := os.Getenv("OUT_PATHS")
-
-	paths := strings.Fields(outPaths)
+	paths := hook.QueueEntries(os.Getenv("OUT_PATHS"), os.Getenv("DRV_PATH"))
 	if len(paths) == 0 {
 		return nil
 	}
@@ -197,10 +194,8 @@ func runServe() error {
 
 	// QueueFunc: enqueue paths in SQLite and notify worker + idle timer.
 	queueFunc := func(paths []string) error {
-		if err := queue.Enqueue(paths); err != nil {
-			return fmt.Errorf("enqueueing paths: %w", err)
-		}
-		// Non-blocking sends to wake both consumers.
+		err := queue.Enqueue(paths)
+		// Wake both consumers, also after a partial error.
 		select {
 		case workerNotify <- struct{}{}:
 		default:
@@ -209,6 +204,10 @@ func runServe() error {
 		select {
 		case idleNotify <- struct{}{}:
 		default:
+		}
+
+		if err != nil {
+			return fmt.Errorf("enqueueing paths: %w", err)
 		}
 
 		return nil
@@ -236,65 +235,18 @@ func runServe() error {
 		"drain-timeout", *drainTimeout,
 	)
 
-	// Start the upload worker.
 	worker := hook.NewWorker(queue, c.PushPaths, *batchSize, workerNotify)
 	worker.DrainTimeout = *drainTimeout
-	workerDone := make(chan struct{})
 
-	workerCtx, workerCancel := context.WithCancel(ctx)
-	defer workerCancel()
-
-	go func() {
-		defer close(workerDone)
-
-		worker.Run(workerCtx)
-	}()
-
-	// Start the socket server.
-	srv := hook.NewServer(ln, queueFunc)
-
-	// Idle exit: cancel the context when both the socket is idle and the queue is empty.
-	if idleTimeout > 0 {
-		go func() {
-			idleTimer := time.NewTimer(idleTimeout)
-			defer idleTimer.Stop()
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-idleNotify:
-					// Activity detected — reset the idle timer.
-					if !idleTimer.Stop() {
-						select {
-						case <-idleTimer.C:
-						default:
-						}
-					}
-
-					idleTimer.Reset(idleTimeout)
-				case <-idleTimer.C:
-					// Timer fired — only exit if the queue is empty.
-					if worker.QueueEmpty() { //nolint:contextcheck // Queue.Count uses background context; local SQLite op
-						slog.Info("Idle timeout reached and queue is empty, shutting down")
-						stop()
-
-						return
-					}
-					// Queue is not empty; reset the timer and keep waiting.
-					slog.Debug("Idle timeout fired but queue is non-empty, waiting")
-					idleTimer.Reset(idleTimeout)
-				}
-			}
-		}()
+	daemon := &hook.Daemon{
+		Server:      hook.NewServer(ln, queueFunc),
+		Worker:      worker,
+		IdleTimeout: idleTimeout,
+		IdleNotify:  idleNotify,
 	}
 
-	// Serve blocks until context is cancelled.
-	_ = srv.Serve(ctx)
-
-	// Wait for worker to finish draining.
-	workerCancel()
-	<-workerDone
+	// Serve until a signal or the idle exit, then drain the queue.
+	_ = daemon.Run(ctx)
 
 	slog.Info("niks3-hook serve stopped")
 

@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -108,18 +110,12 @@ func (q *Queue) Enqueue(paths []string) error {
 		return errors.New("queue is closed")
 	}
 
+	paths = normalizeEntries(paths)
+
 	if q.roots != nil {
-		for _, p := range paths {
-			if err := validateOutputPath(p); err != nil {
-				return err
-			}
-		}
-		for _, p := range paths {
-			if err := q.roots.register(p); err != nil {
-				// Keep any roots already created: startup recovery will enqueue
-				// them even if this batch's database transaction never happens.
-				return err
-			}
+		var err error
+		if paths, err = q.rootEntries(paths); err != nil {
+			return err
 		}
 	}
 
@@ -176,7 +172,7 @@ func (q *Queue) Remove(paths []string) error {
 		// would leave every published output rooted and queued forever.
 		outputs := paths[:0:0]
 		for _, p := range paths {
-			if validateOutputPath(p) == nil {
+			if validateEntry(p) == nil {
 				outputs = append(outputs, p)
 			}
 		}
@@ -247,6 +243,92 @@ func (q *Queue) Close() error {
 	}
 
 	return nil
+}
+
+// rootEntries validates the entries, holds the outputs for their derivation
+// entries and registers a root for each entry. It returns the entries that
+// were rooted and are to be queued.
+func (q *Queue) rootEntries(paths []string) ([]string, error) {
+	for _, p := range paths {
+		if err := validateEntry(p); err != nil {
+			return nil, err
+		}
+	}
+	// Hold the outputs for their derivation entries before anything is
+	// registered in the queue: startup recovers the entry and the outputs
+	// independently from their roots, so a hold created afterwards could be
+	// missing for a recovered entry. Holds of entries that never reach the
+	// queue are pruned at startup, and released below otherwise.
+	q.holdOutputs(paths)
+	queued := paths[:0:0]
+	defer func() {
+		for _, p := range paths {
+			if _, isDrv := drvEntry(p); isDrv && !slices.Contains(queued, p) {
+				// An entry that an earlier Enqueue queued or rooted is still
+				// pending: its holds belong to that enqueue and stay until
+				// the entry is pushed, even though this call failed to root it.
+				if q.pending(p) {
+					continue
+				}
+				if err := q.roots.release(p); err != nil {
+					slog.Warn("Cannot release the holds of an entry that was not queued", "entry", p, "error", err)
+				}
+			}
+		}
+	}()
+	for _, p := range paths {
+		if err := q.roots.register(p); err != nil {
+			if _, isDrv := drvEntry(p); isDrv {
+				// The derivation only adds its realisations: it must not
+				// cost the build's outputs their place in the queue.
+				slog.Warn("Not queueing derivation outputs: cannot retain the derivation", "entry", p, "error", err)
+
+				continue
+			}
+			// Keep any roots already created: startup recovery will enqueue
+			// them even if this batch's database transaction never happens.
+			return nil, err
+		}
+		queued = append(queued, p)
+	}
+
+	return queued, nil
+}
+
+// pending reports whether an entry is queued or has a root, in which case it
+// will be pushed, or recovered at startup, and still needs its holds.
+func (q *Queue) pending(entry string) bool {
+	if _, err := os.Lstat(q.roots.path(entry)); err == nil {
+		return true
+	}
+	var one int
+	err := q.db.QueryRowContext(context.Background(),
+		"SELECT 1 FROM upload_queue WHERE store_path = ?", entry).Scan(&one)
+
+	// Unknown counts as pending: a hold that stays is pruned at startup, one
+	// that is released cannot be brought back.
+	return !errors.Is(err, sql.ErrNoRows)
+}
+
+// holdOutputs retains the outputs queued together with a derivation entry
+// until the entry has been pushed (see gcRoots.hold). Enqueue calls it before
+// it registers any root. The entry is optional, like its root: when an output cannot be held the entry stays queued and
+// the build trace may be lost if the output is collected first, but nothing
+// is held back from the outputs.
+func (q *Queue) holdOutputs(paths []string) {
+	for _, entry := range paths {
+		if _, isDrv := drvEntry(entry); !isDrv {
+			continue
+		}
+		for _, output := range paths {
+			if _, isDrv := drvEntry(output); isDrv {
+				continue
+			}
+			if err := q.roots.hold(output, entry); err != nil {
+				slog.Warn("Not holding output for its derivation entry", "entry", entry, "output", output, "error", err)
+			}
+		}
+	}
 }
 
 func (q *Queue) enqueue(paths []string) error {
