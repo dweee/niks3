@@ -25,11 +25,15 @@ func TestRunGarbageCollection_FinishedOnAnotherReplica(t *testing.T) {
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/closures":
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseCleanupOldClosures})
+			if err := json.NewEncoder(w).Encode(api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseCleanupOldClosures}); err != nil {
+				t.Error(err)
+			}
 		case r.Method == http.MethodGet && r.URL.Path == "/api/gc/status":
 			if polls.Add(1) == 1 {
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseOtherReplica})
+				if err := json.NewEncoder(w).Encode(api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseOtherReplica}); err != nil {
+					t.Error(err)
+				}
 
 				return
 			}
@@ -70,7 +74,9 @@ func TestRunGarbageCollection_NotFoundAfterLocalRun(t *testing.T) {
 		if r.Method == http.MethodDelete {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseCleanupOldClosures})
+			if err := json.NewEncoder(w).Encode(api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseCleanupOldClosures}); err != nil {
+				t.Error(err)
+			}
 
 			return
 		}
