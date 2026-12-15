@@ -137,7 +137,7 @@ func (f *upstreamFilter) contains(ctx context.Context, path string, info *PathIn
 		if ctx.Err() != nil {
 			return false
 		}
-		u := store.JoinPath(hash + ".narinfo")
+		u := store.JoinPath(url.PathEscape(hash) + ".narinfo")
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			continue
