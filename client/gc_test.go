@@ -25,15 +25,11 @@ func TestRunGarbageCollection_FinishedOnAnotherReplica(t *testing.T) {
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/closures":
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
-			if err := json.NewEncoder(w).Encode(api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseCleanupOldClosures}); err != nil {
-				t.Error(err)
-			}
+			writeStatus(t, w, api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseCleanupOldClosures})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/gc/status":
 			if polls.Add(1) == 1 {
 				w.Header().Set("Content-Type", "application/json")
-				if err := json.NewEncoder(w).Encode(api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseOtherReplica}); err != nil {
-					t.Error(err)
-				}
+				writeStatus(t, w, api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseOtherReplica})
 
 				return
 			}
@@ -74,9 +70,7 @@ func TestRunGarbageCollection_NotFoundAfterLocalRun(t *testing.T) {
 		if r.Method == http.MethodDelete {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
-			if err := json.NewEncoder(w).Encode(api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseCleanupOldClosures}); err != nil {
-				t.Error(err)
-			}
+			writeStatus(t, w, api.GCTaskStatus{State: api.GCTaskStateRunning, Phase: api.GCTaskPhaseCleanupOldClosures})
 
 			return
 		}
@@ -94,5 +88,13 @@ func TestRunGarbageCollection_NotFoundAfterLocalRun(t *testing.T) {
 
 	if _, err := c.RunGarbageCollection(t.Context(), "0s", "", false); err == nil {
 		t.Fatal("a 404 after a run seen on this replica must be an error")
+	}
+}
+
+func writeStatus(t *testing.T, w http.ResponseWriter, status api.GCTaskStatus) {
+	t.Helper()
+
+	if err := json.NewEncoder(w).Encode(status); err != nil {
+		t.Errorf("writing status: %v", err)
 	}
 }
