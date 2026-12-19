@@ -26,7 +26,7 @@ func TestClosuresExist_OlderServer(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(api.PresentResponse{Present: []string{key}}); err != nil {
-			t.Error(err)
+			t.Errorf("writing response: %v", err)
 		}
 	}))
 	defer srv.Close()
