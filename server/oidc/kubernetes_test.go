@@ -41,14 +41,15 @@ func kubeAPIServer(t *testing.T, kp *oidcmock.Keypair, wantBearer string) *httpt
 		}
 	}
 	mux.HandleFunc("/.well-known/openid-configuration", auth(func(w http.ResponseWriter, _ *http.Request) {
-		if err := json.NewEncoder(w).Encode(map[string]any{
+		err := json.NewEncoder(w).Encode(map[string]any{
 			"issuer":                                srv.URL,
 			"jwks_uri":                              srv.URL + "/openid/v1/jwks",
 			"response_types_supported":              []string{"id_token"},
 			"subject_types_supported":               []string{"public"},
 			"id_token_signing_alg_values_supported": []string{"RS256"},
-		}); err != nil {
-			t.Error(err)
+		})
+		if err != nil {
+			t.Errorf("writing discovery document: %v", err)
 		}
 	}))
 	mux.HandleFunc("/openid/v1/jwks", auth(func(w http.ResponseWriter, _ *http.Request) {
