@@ -17,6 +17,14 @@
     "nix/**",
     "ci/**"
   ],
+  "upstream_paths": [
+    "nix/packages/goVendorHash-hook.txt",
+    "nix/packages/goVendorHash-mock-oidc-server.txt",
+    "nix/packages/goVendorHash-niks3-pkcs11-signer.txt",
+    "nix/packages/goVendorHash-server.txt",
+    "nix/packages/goVendorHash-tests.txt",
+    "nix/packages/goVendorHash.txt"
+  ],
   "matrix": [
     {
       "system": "x86_64-linux",
