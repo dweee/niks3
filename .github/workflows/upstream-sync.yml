@@ -18,10 +18,10 @@ jobs:
       issues: write
       actions: write
       checks: read
-    uses: dweee/dave-fork-ci/.github/workflows/upstream-sync.yml@8e67901d6a0e8feaaf518a17bcde23bd825c7b88
+    uses: dweee/dave-fork-ci/.github/workflows/upstream-sync.yml@aca0b370b58a6e66bad8ea05a3e26912b5d8e488
     with:
       tool-repository: dweee/dave-fork-ci
-      tool-revision: 8e67901d6a0e8feaaf518a17bcde23bd825c7b88
+      tool-revision: aca0b370b58a6e66bad8ea05a3e26912b5d8e488
       auto-merge: ${{ vars.FORK_CI_AUTO_MERGE == 'true' && vars.NIKS3_PUSH_ENABLED == 'true' }}
       cache: false
       check-workflow: cache-helper-checks.yml
