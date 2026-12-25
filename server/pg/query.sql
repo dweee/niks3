@@ -103,6 +103,35 @@ FOR KEY SHARE OF o;
 SELECT key FROM objects
 WHERE key = any($1::varchar []) AND deleted_at IS NULL;
 
+-- name: MarkLostObjects :exec
+-- Tombstones objects S3 lost. Skips a row whose NARs differ from the given
+-- refs, since it was uploaded again, and one another push has pending, since
+-- that push may commit it without an upload. Byte order avoids deadlocks.
+WITH lost AS (
+    SELECT o.key
+    FROM objects AS o
+    INNER JOIN jsonb_to_recordset(sqlc.arg(objects)::jsonb) AS t (key varchar, refs varchar []) ON t.key = o.key
+    WHERE o.deleted_at IS NULL
+      AND (
+          t.refs IS NULL
+          OR ARRAY(SELECT DISTINCT r FROM unnest(o.refs) AS r WHERE r LIKE 'nar/%' ORDER BY r)
+          = ARRAY(SELECT DISTINCT r FROM unnest(t.refs) AS r WHERE r LIKE 'nar/%' ORDER BY r)
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM pending_objects AS po
+          WHERE po.key = o.key AND po.pending_closure_id <> sqlc.arg(push_id)::bigint
+      )
+    ORDER BY o.key COLLATE "C"
+    FOR NO KEY UPDATE OF o
+)
+
+UPDATE objects AS o
+SET
+    deleted_at = timezone('UTC', now()),
+    first_deleted_at = timezone('UTC', now())
+FROM lost
+WHERE o.key = lost.key;
+
 -- name: TouchLiveClosures :many
 -- Rows younger than ten minutes keep their age, since GC cuts off by days.
 -- Locking in byte order stops overlapping callers from deadlocking, and waits
@@ -142,11 +171,15 @@ SELECT
 FROM pending_objects AS po
 WHERE po.key = sqlc.arg(key)::varchar AND po.pending_closure_id = sqlc.arg(pending_closure_id)::bigint
 ON CONFLICT (key) DO UPDATE SET
-    refs = (
-        SELECT ARRAY(
-            SELECT DISTINCT unnest(objects.refs || excluded.refs)
+    -- A tombstoned object was uploaded again, as in commit_pending_closure.
+    refs = CASE
+        WHEN objects.deleted_at IS NOT NULL THEN ARRAY(
+            SELECT DISTINCT r
+            FROM unnest(objects.refs || excluded.refs) AS r
+            WHERE r NOT LIKE 'nar/%' OR r = any(excluded.refs)
         )
-    ),
+        ELSE ARRAY(SELECT DISTINCT unnest(objects.refs || excluded.refs))
+    END,
     size = coalesce(objects.size, excluded.size),
     deleted_at = NULL,
     first_deleted_at = NULL;
@@ -227,9 +260,15 @@ SELECT DISTINCT key FROM closure_reach;
 -- Lock the old closures that have no pin until the transaction ends.
 -- Closures that a pin request is locking are skipped. Waiting for them would
 -- delete a closure right after it got pinned.
+-- What a pin pointed at before stays while it is readable.
 SELECT c.key FROM closures AS c
-WHERE c.updated_at < $1
+WHERE c.updated_at < sqlc.arg(cutoff)
   AND c.key NOT IN (SELECT narinfo_key FROM pins)
+  AND c.key NOT IN (
+      SELECT p.previous_narinfo_key FROM pins AS p
+      WHERE p.previous_narinfo_key IS NOT NULL
+        AND p.moved_at > now() - sqlc.arg(grace)::interval
+  )
 ORDER BY c.key COLLATE "C"
 FOR UPDATE SKIP LOCKED;
 
@@ -238,8 +277,13 @@ FOR UPDATE SKIP LOCKED;
 -- sees pins that committed after the lock query ran. Without the check, such
 -- a pin would make the delete fail on the foreign key.
 DELETE FROM closures
-WHERE key = any($1::varchar [])
-  AND key NOT IN (SELECT narinfo_key FROM pins);
+WHERE key = any(sqlc.arg(keys)::varchar [])
+  AND key NOT IN (SELECT narinfo_key FROM pins)
+  AND key NOT IN (
+      SELECT p.previous_narinfo_key FROM pins AS p
+      WHERE p.previous_narinfo_key IS NOT NULL
+        AND p.moved_at > now() - sqlc.arg(grace)::interval
+  );
 
 -- name: DeleteObjects :exec
 DELETE FROM objects
@@ -321,7 +365,8 @@ stale_objects AS (
 -- committed during the first mark is a root of the second.
 UPDATE objects
 SET
-    deleted_at = ct.now,
+    -- A verifying push may have tombstoned the row after this statement began.
+    deleted_at = GREATEST(ct.now, first_deleted_at),
     first_deleted_at = COALESCE(first_deleted_at, ct.now)
 FROM stale_objects, ct
 WHERE objects.key = stale_objects.key;
@@ -361,12 +406,21 @@ FOR SHARE;
 
 -- name: UpsertPin :exec
 -- Create or update a pin. Updates the narinfo_key, store_path, and updated_at if the pin already exists.
+-- Sets previous_narinfo_key and moved_at only when narinfo_key changes.
 INSERT INTO pins (name, narinfo_key, store_path, created_at, updated_at)
-VALUES ($1, $2, $3, timezone('UTC', now()), timezone('UTC', now()))
+VALUES ($1, $2, $3, now(), now())
 ON CONFLICT (name) DO UPDATE SET
     narinfo_key = EXCLUDED.narinfo_key,
     store_path = EXCLUDED.store_path,
-    updated_at = timezone('UTC', now());
+    previous_narinfo_key = CASE
+        WHEN pins.narinfo_key != EXCLUDED.narinfo_key THEN pins.narinfo_key
+        ELSE pins.previous_narinfo_key
+    END,
+    moved_at = CASE
+        WHEN pins.narinfo_key != EXCLUDED.narinfo_key THEN now()
+        ELSE pins.moved_at
+    END,
+    updated_at = now();
 
 -- name: GetPin :one
 SELECT name, narinfo_key, store_path, created_at, updated_at
@@ -381,3 +435,30 @@ WHERE name = $1;
 SELECT name, narinfo_key, store_path, created_at, updated_at
 FROM pins
 ORDER BY name;
+
+-- name: GetReadablePinTargets :many
+-- What the pins matching the LIKE patterns point at, and what they pointed
+-- at before, while the grace period of the move lasts.
+SELECT p.narinfo_key
+FROM pins AS p
+WHERE p.name LIKE ANY(sqlc.arg(patterns)::varchar [])
+UNION
+SELECT p.previous_narinfo_key::varchar
+FROM pins AS p
+WHERE
+    p.name LIKE ANY(sqlc.arg(patterns)::varchar [])
+    AND p.previous_narinfo_key IS NOT NULL
+    AND p.moved_at > now() - sqlc.arg(grace)::interval;
+
+-- name: GetReachableKeys :many
+WITH RECURSIVE reach (key) AS (
+    SELECT sqlc.arg(key)::varchar
+    UNION
+    SELECT ref
+    FROM reach
+    INNER JOIN objects AS o ON reach.key = o.key
+    CROSS JOIN LATERAL unnest(o.refs) AS ref
+)
+
+SELECT reach.key::varchar
+FROM reach;
