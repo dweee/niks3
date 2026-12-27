@@ -115,7 +115,14 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.authTokenFile != "" || cfg.mtls.enable;
+        message = "services.niks3-auto-upload requires authTokenFile unless services.niks3-auto-upload.mtls.enable is true.";
+      }
+    ];
     nix.settings.post-build-hook = toString postBuildHookScript;
+    services.niks3-auto-upload.authTokenFile = lib.mkIf cfg.mtls.enable (lib.mkOptionDefault "");
 
     launchd.daemons.niks3-auto-upload = {
       serviceConfig = {
@@ -129,12 +136,16 @@ in
             idleStr = if cfg.idleExitTimeout == 0 then "0" else "${toString cfg.idleExitTimeout}s";
           in
           [
+            # At boot launchd can start the job before the Nix volume is
+            # mounted, and it never retries a job whose program is missing.
+            "/bin/sh"
+            "-c"
+            ''/bin/wait4path /nix/store && exec "$@"''
+            "niks3-hook"
             (lib.getExe' cfg.package "niks3-hook")
             "serve"
             "--server-url"
             cfg.serverUrl
-            "--auth-token-path"
-            cfg.authTokenFile
             "--socket"
             cfg.socketPath
             "--batch-size"
@@ -148,6 +159,10 @@ in
           ]
           ++ lib.optional cfg.verifyS3Integrity "--verify-s3-integrity"
           ++ lib.optional cfg.debug "--debug"
+          ++ lib.optionals (cfg.authTokenFile != "") [
+            "--auth-token-path"
+            cfg.authTokenFile
+          ]
           ++ lib.optionals cfg.mtls.enable [
             "--client-cert"
             cfg.mtls.clientCert

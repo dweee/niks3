@@ -107,7 +107,17 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.authTokenFile != "" || cfg.mtls.enable;
+        message = "services.niks3-auto-upload requires authTokenFile unless services.niks3-auto-upload.mtls.enable is true.";
+      }
+    ];
     nix.settings.post-build-hook = toString postBuildHookScript;
+    # Set empty default for authTokenFile only when mTLS is enabled so it can
+    # still be provided if needed, while missing authTokenFile without mTLS
+    # fails at evaluation time.
+    services.niks3-auto-upload.authTokenFile = lib.mkIf cfg.mtls.enable (lib.mkOptionDefault "");
 
     systemd.sockets.niks3-auto-upload = {
       description = "niks3 auto-upload socket";
@@ -148,8 +158,6 @@ in
               "serve"
               "--server-url"
               (lib.escapeShellArg cfg.serverUrl)
-              "--auth-token-path"
-              "%d/auth-token"
               "--socket"
               (lib.escapeShellArg cfg.socketPath)
               "--batch-size"
@@ -163,6 +171,10 @@ in
             ]
             ++ lib.optional cfg.verifyS3Integrity "--verify-s3-integrity"
             ++ lib.optional cfg.debug "--debug"
+            ++ lib.optionals (cfg.authTokenFile != "") [
+              "--auth-token-path"
+              "%d/auth-token"
+            ]
             ++ lib.optionals cfg.mtls.enable [
               "--client-cert"
               "%d/client-cert"
@@ -183,14 +195,15 @@ in
         CacheDirectory = "niks3-hook";
         # Secrets are typically root-only (sops-nix, agenix). systemd hands
         # the dynamic user a private copy.
-        LoadCredential = [
-          "auth-token:${cfg.authTokenFile}"
-        ]
-        ++ lib.optionals cfg.mtls.enable [
-          "client-cert:${cfg.mtls.clientCert}"
-          "client-key:${cfg.mtls.clientKey}"
-        ]
-        ++ lib.optional (cfg.mtls.enable && cfg.mtls.caCert != null) "ca-cert:${cfg.mtls.caCert}";
+        LoadCredential =
+          lib.optionals (cfg.authTokenFile != "") [
+            "auth-token:${cfg.authTokenFile}"
+          ]
+          ++ lib.optionals cfg.mtls.enable [
+            "client-cert:${cfg.mtls.clientCert}"
+            "client-key:${cfg.mtls.clientKey}"
+          ]
+          ++ lib.optional (cfg.mtls.enable && cfg.mtls.caCert != null) "ca-cert:${cfg.mtls.caCert}";
 
         # Hardening
         NoNewPrivileges = true;
