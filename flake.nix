@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/c4761e97a7a1219b83355ea42658cecc5f6d9b40";
 
-    treefmt-nix.url = "github:numtide/treefmt-nix/a6b1779a5e91ce6f4533c1dba3317c5f2d71510a";
+    treefmt-nix.url = "github:numtide/treefmt-nix/92832c14a6cf82a569141f2b3399acf114c16d33";
     treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
   };
 
