@@ -369,9 +369,7 @@ func runServer(opts *options) error {
 	if opts.EnableReadProxy {
 		service.EnableReadProxy = true
 		service.ReadRedirectTTL = opts.ReadRedirectTTL
-		// Register without method prefix to avoid ServeMux conflicts with
-		// auto-generated HEAD routes. The handler rejects non-GET/HEAD itself.
-		mux.HandleFunc("/{path...}", service.RequireRead(service.ReadProxyHandler))
+		service.registerReadProxy(mux)
 		slog.Info("Read proxy enabled — serving cache objects from S3")
 
 		if opts.ReadRedirectTTL > 0 {
@@ -673,6 +671,14 @@ func (s *Service) InitializeBucket(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// registerReadProxy adds the read proxy route. Tests use it too, so that they
+// check the access rules of the route that the server really serves.
+func (s *Service) registerReadProxy(mux *http.ServeMux) {
+	// Register without method prefix to avoid ServeMux conflicts with
+	// auto-generated HEAD routes. The handler rejects non-GET/HEAD itself.
+	mux.HandleFunc("/{path...}", s.RequireRead(s.ReadProxyHandler))
 }
 
 // registerAPIRoutes adds the authenticated API endpoints to mux.

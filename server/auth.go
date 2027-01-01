@@ -192,6 +192,12 @@ func (s *Service) RequireRead(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
+		// The same marker as in RequireScope, for the principals that it admits.
+		// A pin-scoped principal has no read scope, so it gets no marker.
+		if slices.Contains(p.scopes, oidc.ScopeRead) {
+			w.Header().Set("X-Niks3-Authenticated-Read", "true")
+		}
+
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 	}
 }
