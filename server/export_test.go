@@ -176,3 +176,6 @@ func PrincipalFromContext(r *http.Request) ([]string, []oidc.Scope, bool) {
 
 	return p.readPins, p.scopes, true
 }
+
+// RegisterReadProxyForTest exposes registerReadProxy to tests.
+func (s *Service) RegisterReadProxyForTest(mux *http.ServeMux) { s.registerReadProxy(mux) }
